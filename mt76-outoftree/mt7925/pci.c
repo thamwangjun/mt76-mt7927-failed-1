@@ -561,14 +561,21 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
 	if (!mt7925_disable_aspm && mt76_pci_aspm_supported(pdev))
 		dev->aspm_supported = true;
 
-	/* Power control - needed for all devices before DMA init */
-	ret = __mt792x_mcu_fw_pmctrl(dev);
-	if (ret)
-		goto err_free_dev;
+	/* Power control - needed for MT7925 before DMA init.
+	 * MT7927 skips this - LPCTL not usable before reset sequence.
+	 * MT7927 will handle power via pre_init and reset instead.
+	 */
+	if (pdev->device != 0x7927) {
+		ret = __mt792x_mcu_fw_pmctrl(dev);
+		if (ret)
+			goto err_free_dev;
 
-	ret = __mt792xe_mcu_drv_pmctrl(dev);
-	if (ret)
-		goto err_free_dev;
+		ret = __mt792xe_mcu_drv_pmctrl(dev);
+		if (ret)
+			goto err_free_dev;
+	} else {
+		dev_info(mdev->dev, "MT7927: Skipping LPCTL power control (handled by reset sequence)\n");
+	}
 
 	mdev->rev = (mt76_rr(dev, MT_HW_CHIPID) << 16) |
 		    (mt76_rr(dev, MT_HW_REV) & 0xff);

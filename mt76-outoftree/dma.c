@@ -7,6 +7,15 @@
 #include "mt76.h"
 #include "dma.h"
 
+/*
+ * Structure to track coherent DMA buffers in skb->cb
+ * Used for MCU/FWDL queues where streaming DMA fails on some AMD IOMMU systems
+ */
+struct mt76_coherent_buf_info {
+	void *buf;	/* Coherent buffer virtual address */
+	u32 len;	/* Buffer length */
+};
+
 #if IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED)
 
 #define Q_READ(_q, _field) ({						\
@@ -339,6 +348,16 @@ mt76_dma_add_buf(struct mt76_dev *dev, struct mt76_queue *q,
 		WRITE_ONCE(desc->info, cpu_to_le32(info));
 		WRITE_ONCE(desc->ctrl, cpu_to_le32(ctrl));
 
+		/* Debug: show first few descriptor writes for FWDL queue */
+		{
+			static int desc_debug_cnt = 0;
+			if (desc_debug_cnt < 3 && q->hw_idx == 16) {
+				pr_info("[DMA DESC] q=%d idx=%d: buf0=0x%08x ctrl=0x%08x buf1=0x%08x info=0x%08x\n",
+					q->hw_idx, idx, buf0, ctrl, buf1, info);
+				desc_debug_cnt++;
+			}
+		}
+
 		q->head = next;
 		q->queued++;
 	}
@@ -359,6 +378,19 @@ mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q, int idx,
 	if (!e->skip_buf0)
 		dma_unmap_single(dev->dma_dev, e->dma_addr[0], e->dma_len[0],
 				 DMA_TO_DEVICE);
+	else if (e->dma_addr[0] && e->skb && (q->hw_idx == 15 || q->hw_idx == 16)) {
+		/*
+		 * Coherent buffer used for MCU/FWDL queues - free it.
+		 * Buffer info is stored in skb->cb.
+		 */
+		struct mt76_coherent_buf_info *cbi;
+		cbi = (struct mt76_coherent_buf_info *)e->skb->cb;
+		if (cbi->buf) {
+			dma_free_coherent(dev->dma_dev, cbi->len,
+					  cbi->buf, e->dma_addr[0]);
+			cbi->buf = NULL;
+		}
+	}
 
 	if (!e->skip_buf1)
 		dma_unmap_single(dev->dma_dev, e->dma_addr[1], e->dma_len[1],
@@ -504,6 +536,8 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 {
 	struct mt76_queue_buf buf = {};
 	dma_addr_t addr;
+	void *coherent_buf = NULL;
+	static int debug_cnt = 0;
 
 	if (test_bit(MT76_MCU_RESET, &dev->phy.state))
 		goto error;
@@ -511,13 +545,52 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 	if (q->queued + 1 >= q->ndesc - 1)
 		goto error;
 
-	addr = dma_map_single(dev->dma_dev, skb->data, skb->len,
-			      DMA_TO_DEVICE);
-	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
-		goto error;
+	/*
+	 * WORKAROUND: On AMD systems with IOMMU, streaming DMA mappings
+	 * (dma_map_single) can fail with page faults even when the mapping
+	 * appears to succeed. Use coherent DMA buffers for FWDL queue (16)
+	 * and MCU queue (15) to bypass this issue.
+	 *
+	 * Coherent DMA works reliably (ring descriptors use it).
+	 */
+	if (q->hw_idx == 15 || q->hw_idx == 16) {
+		struct mt76_coherent_buf_info *cbi;
+
+		/* Use coherent DMA for MCU/FWDL queues */
+		coherent_buf = dma_alloc_coherent(dev->dma_dev, skb->len,
+						  &addr, GFP_ATOMIC);
+		if (!coherent_buf) {
+			dev_err(dev->dev, "[DMA] coherent alloc failed, len=%d\n",
+				skb->len);
+			goto error;
+		}
+		memcpy(coherent_buf, skb->data, skb->len);
+
+		/* Store coherent buffer info in skb->cb for cleanup */
+		cbi = (struct mt76_coherent_buf_info *)skb->cb;
+		cbi->buf = coherent_buf;
+		cbi->len = skb->len;
+
+		if (debug_cnt < 5) {
+			dev_info(dev->dev, "[DMA COHERENT] q=%d len=%d dma=0x%llx\n",
+				 q->hw_idx, skb->len, (unsigned long long)addr);
+			debug_cnt++;
+		}
+	} else {
+		/* Use streaming DMA for data queues */
+		addr = dma_map_single(dev->dma_dev, skb->data, skb->len,
+				      DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(dev->dma_dev, addr))) {
+			dev_err(dev->dev, "[DMA DEBUG] dma_map_single FAILED!\n");
+			goto error;
+		}
+	}
 
 	buf.addr = addr;
 	buf.len = skb->len;
+	/* Mark that we used coherent buffer so cleanup knows */
+	if (coherent_buf)
+		buf.skip_unmap = true;
 
 	spin_lock_bh(&q->lock);
 	mt76_dma_add_buf(dev, q, &buf, 1, tx_info, skb, NULL);

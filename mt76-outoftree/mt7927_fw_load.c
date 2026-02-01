@@ -101,6 +101,31 @@ int mt7927_load_patch(struct mt76_dev *dev, const char *name)
 	const struct mt76_connac2_patch_sec *sec;
 	const struct firmware *fw = NULL;
 	int ret, offset;
+	struct mt76_queue *fwdl_q = dev->q_mcu[MT_MCUQ_FWDL];
+
+	/* Debug: Print FWDL ring configuration */
+	if (fwdl_q) {
+		dev_info(dev->dev, "[MT7927] FWDL Ring Debug:\n");
+		dev_info(dev->dev, "  Ring desc_dma (phys): 0x%llx\n",
+			 (unsigned long long)fwdl_q->desc_dma);
+		dev_info(dev->dev, "  Ring desc (virt): %px\n", fwdl_q->desc);
+		dev_info(dev->dev, "  Ring ndesc: %d, hw_idx: %d\n",
+			 fwdl_q->ndesc, fwdl_q->hw_idx);
+		dev_info(dev->dev, "  Ring regs: %px\n", fwdl_q->regs);
+		/* Read back ring base from hardware */
+		if (fwdl_q->regs) {
+			u32 base_lo = readl(&fwdl_q->regs->desc_base);
+			u32 ring_size = readl(&fwdl_q->regs->ring_size);
+			u32 cpu_idx = readl(&fwdl_q->regs->cpu_idx);
+			u32 dma_idx = readl(&fwdl_q->regs->dma_idx);
+			dev_info(dev->dev, "  HW desc_base: 0x%08x\n", base_lo);
+			dev_info(dev->dev, "  HW ring_size: %d, cpu_idx: %d, dma_idx: %d\n",
+				 ring_size, cpu_idx, dma_idx);
+		}
+	} else {
+		dev_err(dev->dev, "[MT7927] FWDL queue not initialized!\n");
+		return -EINVAL;
+	}
 	u32 len, addr, data_mode;
 
 	dev_info(dev->dev, "[MT7927] Loading patch: %s (no mailbox protocol)\n", name);
@@ -267,22 +292,62 @@ int mt7927_load_ram(struct mt76_dev *dev, const char *name)
 		dev_info(dev->dev, "[MT7927] Region %d sent successfully\n", i);
 	}
 
-	/* MT7927: Skip FW_START - it's a mailbox command that ROM doesn't support.
-	 * The firmware should already be executing after we sent all regions.
-	 * As a nudge, set AP2WF SW_INIT_DONE bit to signal host is ready. */
+	/* MT7927: Send FW_START command via polling (no response wait).
+	 * The ROM may not respond via mailbox, but we need to tell the
+	 * firmware to start executing.
+	 * NOTE: Do NOT set FW_START_OVERRIDE - let firmware use its built-in
+	 * entry point from the firmware headers. */
 	{
+		struct {
+			__le32 option;
+			__le32 addr;
+		} fw_start_req = {
+			.option = cpu_to_le32(0),  /* No override - use firmware's default entry */
+			.addr = cpu_to_le32(0),    /* Ignored when no override */
+		};
 		u32 ap2wf, mcu_ready;
-		/* Read current AP2WF bus status */
+		int poll_cnt;
+
+		dev_info(dev->dev, "[MT7927] Sending FW_START command (waiting for response)\n");
+
+		/* Send FW_START and wait for firmware response */
+		ret = mt76_mcu_send_msg(dev, MCU_CMD(FW_START_REQ), &fw_start_req,
+					sizeof(fw_start_req), true);
+		if (ret) {
+			dev_warn(dev->dev, "[MT7927] FW_START send failed: %d (continuing)\n", ret);
+			/* Don't fail - the command might still work */
+		}
+
+		/* Give firmware time to start */
+		msleep(100);
+
+		/* Set AP2WF SW_INIT_DONE bit to signal host is ready */
 		ap2wf = __mt76_rr(dev, 0x7C000140);
 		__mt76_wr(dev, 0x7C000140, ap2wf | BIT(4));
 		dev_info(dev->dev, "[MT7927] Set AP2WF SW_INIT_DONE (0x7C000140 |= BIT4)\n");
-		
-		/* Check MCU ready status in MT_CONN_ON_MISC (0x7c0600f0) */
-		mcu_ready = __mt76_rr(dev, 0x7c0600f0);
-		dev_info(dev->dev, "[MT7927] MCU ready register (0x7c0600f0) = 0x%08x\n", mcu_ready);
-	}
 
-	dev_info(dev->dev, "[MT7927] Skipping FW_START (mailbox not supported)\n");
+		/* Poll for firmware ready (FW_N9_RDY = BIT 2 of MT_CONN_ON_MISC) */
+		dev_info(dev->dev, "[MT7927] Polling for firmware ready (FW_N9_RDY)...\n");
+		for (poll_cnt = 0; poll_cnt < 100; poll_cnt++) {
+			mcu_ready = __mt76_rr(dev, 0x7c0600f0);
+			if (mcu_ready & BIT(2)) {  /* FW_N9_RDY */
+				dev_info(dev->dev, "[MT7927] Firmware ready! (0x%08x after %dms)\n",
+					 mcu_ready, poll_cnt * 10);
+				break;
+			}
+			if ((poll_cnt % 10) == 0) {
+				dev_info(dev->dev, "[MT7927] Waiting for FW_N9_RDY... (0x%08x)\n",
+					 mcu_ready);
+			}
+			msleep(10);
+		}
+
+		if (!(mcu_ready & BIT(2))) {
+			dev_warn(dev->dev, "[MT7927] Firmware not ready after 1s (0x%08x)\n",
+				 mcu_ready);
+			dev_warn(dev->dev, "[MT7927] Continuing anyway - MCU commands may fail\n");
+		}
+	}
 
 	dev_info(dev->dev, "[MT7927] RAM firmware loaded successfully\n");
 	ret = 0;

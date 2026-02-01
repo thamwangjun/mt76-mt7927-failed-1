@@ -1,47 +1,46 @@
-# SPDX-License-Identifier: GPL-2.0-only
-obj-$(CONFIG_MT76_CORE) += mt76.o
-obj-$(CONFIG_MT76_USB) += mt76-usb.o
-obj-$(CONFIG_MT76_SDIO) += mt76-sdio.o
-obj-$(CONFIG_MT76x02_LIB) += mt76x02-lib.o
-obj-$(CONFIG_MT76x02_USB) += mt76x02-usb.o
-obj-$(CONFIG_MT76_CONNAC_LIB) += mt76-connac-lib.o
-obj-$(CONFIG_MT792x_LIB) += mt792x-lib.o
-obj-$(CONFIG_MT792x_USB) += mt792x-usb.o
+# Wrapper Makefile for out-of-tree mt76 build
+# The actual Kbuild definitions are in Kbuild file
 
-mt76-y := \
-	mmio.o util.o trace.o dma.o mac80211.o debugfs.o eeprom.o \
-	tx.o agg-rx.o mcu.o wed.o scan.o channel.o
+KDIR ?= /lib/modules/$(shell uname -r)/build
+PWD := $(shell pwd)
 
-mt76-$(CONFIG_PCI) += pci.o
-mt76-$(CONFIG_NL80211_TESTMODE) += testmode.o
+# Config options for mt7927 build
+EXTRA_CFLAGS += -DCONFIG_MT76_CORE=m
+EXTRA_CFLAGS += -DCONFIG_MT76_USB=m
+EXTRA_CFLAGS += -DCONFIG_MT76_SDIO=m
+EXTRA_CFLAGS += -DCONFIG_MT76x02_LIB=m
+EXTRA_CFLAGS += -DCONFIG_MT76x02_USB=m
+EXTRA_CFLAGS += -DCONFIG_MT76_CONNAC_LIB=m
+EXTRA_CFLAGS += -DCONFIG_MT792x_LIB=m
+EXTRA_CFLAGS += -DCONFIG_MT792x_USB=m
+EXTRA_CFLAGS += -DCONFIG_MT7925_COMMON=m
+EXTRA_CFLAGS += -DCONFIG_MT7925E=m
+EXTRA_CFLAGS += -DCONFIG_PCI=y
 
-mt76-usb-y := usb.o usb_trace.o
-mt76-sdio-y := sdio.o sdio_txrx.o
+all: modules
 
-CFLAGS_trace.o := -I$(src)
-CFLAGS_usb_trace.o := -I$(src)
-CFLAGS_mt76x02_trace.o := -I$(src)
-CFLAGS_mt792x_trace.o := -I$(src)
+modules:
+	$(MAKE) -C $(KDIR) M=$(PWD) \
+		CONFIG_MT76_CORE=m \
+		CONFIG_MT76_USB=m \
+		CONFIG_MT76_SDIO=m \
+		CONFIG_MT76x02_LIB=m \
+		CONFIG_MT76x02_USB=m \
+		CONFIG_MT76_CONNAC_LIB=m \
+		CONFIG_MT792x_LIB=m \
+		CONFIG_MT792x_USB=m \
+		CONFIG_MT7925_COMMON=m \
+		CONFIG_MT7925E=m \
+		modules
 
-mt76x02-lib-y := mt76x02_util.o mt76x02_mac.o mt76x02_mcu.o \
-		 mt76x02_eeprom.o mt76x02_phy.o mt76x02_mmio.o \
-		 mt76x02_txrx.o mt76x02_trace.o mt76x02_debugfs.o \
-		 mt76x02_dfs.o mt76x02_beacon.o
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	rm -f *.o *.ko *.mod.c *.mod *.symvers *.order .*.cmd
+	rm -rf .tmp_versions
+	find . -name "*.o" -delete
+	find . -name "*.ko" -delete
+	find . -name ".*.cmd" -delete
+	find . -name "*.mod" -delete
+	find . -name "*.mod.c" -delete
 
-mt76x02-usb-y := mt76x02_usb_mcu.o mt76x02_usb_core.o
-
-mt76-connac-lib-y := mt76_connac_mcu.o mt76_connac_mac.o mt76_connac3_mac.o
-
-mt792x-lib-y := mt792x_core.o mt792x_mac.o mt792x_trace.o \
-		mt792x_debugfs.o mt792x_dma.o mt7927_fw_load.o
-mt792x-lib-$(CONFIG_ACPI) += mt792x_acpi_sar.o
-mt792x-usb-y := mt792x_usb.o
-
-obj-$(CONFIG_MT76x0_COMMON) += mt76x0/
-obj-$(CONFIG_MT76x2_COMMON) += mt76x2/
-obj-$(CONFIG_MT7603E) += mt7603/
-obj-$(CONFIG_MT7615_COMMON) += mt7615/
-obj-$(CONFIG_MT7915E) += mt7915/
-obj-$(CONFIG_MT7921_COMMON) += mt7921/
-obj-$(CONFIG_MT7996E) += mt7996/
-obj-$(CONFIG_MT7925_COMMON) += mt7925/
+.PHONY: all modules clean

@@ -217,20 +217,24 @@ int mt7927e_mcu_init(struct mt792x_dev *dev)
 
 	mt76_rmw_field(dev, MT_PCIE_MAC_PM, MT_PCIE_MAC_PM_L0S_DIS, 1);
 
-	/* MT7927: Firmware was already loaded via custom polling loader during probe.
-	 * Skip calling mt7925_run_firmware() which would try to reload via mailbox protocol.
-	 * The MT7927 MCU doesn't support mailbox commands, so we can't do the usual post-init
-	 * (get NIC capability, load CLC, enable logging). Just mark MCU as running. */
-	
-	dev_info(mdev->dev, "MT7927: Firmware already loaded via polling loader\n");
-	
+	/* MT7927: Load firmware via polling loader (no mailbox protocol).
+	 * This calls mt7927_load_patch() and mt7927_load_ram() which use
+	 * polling-based firmware download without waiting for MCU responses. */
+	dev_info(mdev->dev, "MT7927: Loading firmware via polling loader\n");
+	err = mt792x_load_firmware(dev);
+	if (err) {
+		dev_err(mdev->dev, "MT7927: Firmware loading failed: %d\n", err);
+		return err;
+	}
+	dev_info(mdev->dev, "MT7927: Firmware loaded successfully\n");
+
 	/* Mark MCU as running - allows driver to proceed with hardware initialization */
 	set_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
-	dev_info(mdev->dev, "MT7927: MCU marked as running (mailbox commands not supported)\n");
-	
+	dev_info(mdev->dev, "MT7927: MCU marked as running\n");
+
 	/* Clean up firmware download queue */
 	mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[MT_MCUQ_FWDL], false);
-	
+
 	dev_info(mdev->dev, "MT7927: mcu_init complete\n");
 
 	return 0;
